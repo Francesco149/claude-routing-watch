@@ -58,6 +58,7 @@ Hand this file to Claude Code (or any coding agent) to install and verify `routi
    python3 -m json.tool ~/.claude/settings.json > /dev/null
    python3 ~/.claude/hooks/routing_watch.py session-start
    python3 ~/.claude/hooks/routing_watch.py --recent 48
+   python3 ~/.claude/hooks/routing_watch.py --recent 48 --effort=medium
    ```
 
 4. **Expected behavior:**
