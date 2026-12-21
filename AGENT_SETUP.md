@@ -62,5 +62,6 @@ Hand this file to Claude Code (or any coding agent) to install and verify `routi
 
 4. **Expected behavior:**
    - On `SessionStart`: prints a 1-line check (~42 tokens) asking Opus to verify its numeric reasoning effort level (`low=3, medium=4, high=8, xhigh=25`; `5/10/15/40` is the older routing).
-   - On `PostToolUse` / `Stop`: silent (0 tokens) when healthy; alerts once per anomaly if a mid-session cache wipe, >500k warm-TTFT cliff, thinking-rate/speed shift, or protocol/signature drift occurs.
-   - To tune the expected effort number or thresholds for future checkpoints, edit the constants at the top of `~/.claude/hooks/routing_watch.py`.
+   - On `PostToolUse` / `Stop`: silent (0 tokens) when healthy; alerts once per anomaly if a mid-session cache wipe, >500k warm-TTFT cliff, parallel-Bash collapse, per-effort thinking/output/speed shift, or protocol/signature/new-checkpoint drift occurs. Labels every session in `~/.claude/state/routing-watch/sessions.json` and logs alerts to `events.jsonl`.
+   - To record a baseline for future model/arm/epoch change detection: `python3 ~/.claude/hooks/routing_watch.py --baseline save <name> 336`.
+   - To tune the expected effort numbers or per-effort thresholds for future checkpoints, edit `EFFORT_THRESHOLDS` at the top of `~/.claude/hooks/routing_watch.py`.

@@ -112,10 +112,12 @@ A zero-dependency Python 3 script (standard library only) that plugs into Claude
 - **`PostToolUse` + `Stop`** (0 tokens when healthy, incremental byte-offset tail in `<5 ms`):
   1. **Unexplained mid-session full cache wipe** (`cache_read == 0`, `cache_create >= 80%` of `prev_ctx >= 50k`, `<50m` gap)
   2. **Warm-TTFT cliff above 500k** (4 consecutive warm cache hits `>= 2.8s`)
-  3. **Thinking speed shift** (rolling 20-turn median `< 76 tok/s` on `xhigh` / `< 65` on other efforts, or `> 155 tok/s` for stealth faster/smaller models)
-  4. **Zero-thinking rate & depth shift** on `xhigh` (rolling 40-turn zero-thinking `>= 38%`, or median thinking tokens `< 50` / `> 1000`)
-  5. **Protocol / stealth A/B drift** (`model` mismatch/swap, `thinking.signature` protobuf header structure or mid-session epoch drift, `speed`/`service_tier`/`inference_geo`/`fallback_credit` changes, mid-session `betas`/`atis-latch`/`api-request-route` changes)
-- **CLI audit** (`--check` / `--recent`): also reports `xhigh` & `medium` request counts, parallel tool-call rate (`par%`), and masked `atis-latch` arm type (`empty` vs `16hex:<prefix>..`).
+  3. **Parallel `Bash` collapse** (Opus `medium`/`high`/`xhigh` parallel `Bash,Bash` rate `<= 4%` over 25 Bash-first turns, or mid-session drop from `>= 20%` to `<= 5%`)
+  4. **Per-effort zero-thinking rate, thinking depth, and output length shifts** across `low`, `medium`, `high`, and `xhigh` (including `medium` output-token drop `< 420`)
+  5. **Per-effort thinking speed shift** (rolling 20-turn median `< 72 tok/s` on `xhigh` / `< 60` on `high` / `< 48` on `medium` / `< 45` on `low`, or `> 155 tok/s` for stealth faster/smaller models)
+  6. **Protocol / stealth A/B & new-checkpoint drift** (`model` mismatch/swap, `thinking.signature` protobuf header structure or mid-session epoch drift, `speed`/`service_tier`/`inference_geo`/`fallback_credit` changes, mid-session `betas`/`atis-latch`/`api-request-route` changes, plus one-time alerts on first sighting of a new model, `atis-latch` arm, or signature epoch when `baselines.json` is initialized)
+- **Automatic session labeling & event log**: every session is classified (`routing-A`, `routing-B`, `flipped:A->B`, `lean-A`/`lean-B`, `mixed`, `short`, `non-opus`) and indexed in `~/.claude/state/routing-watch/sessions.json`; all triggered alerts are appended to `~/.claude/state/routing-watch/events.jsonl`.
+- **CLI audit** (`--check` / `--recent`): unchanged interface, showing session routing label, `xhigh` & `medium` request counts, parallel `Bash` rate (`pb=`), and masked `atis-latch` arm (`empty` vs `16hex:<prefix>..`).
 
 ### Manual CLI Audit
 
@@ -125,6 +127,20 @@ python3 ~/.claude/hooks/routing_watch.py --recent 48
 
 # Audit a single transcript:
 python3 ~/.claude/hooks/routing_watch.py --check /path/to/session.jsonl
+```
+
+### Baseline Profiling & Session Labels (New Models / Checkpoints)
+
+```bash
+# Profile behavior & fingerprints grouped by (model, effort, atis-latch) over the last 7 days:
+python3 ~/.claude/hooks/routing_watch.py --profile 168
+
+# Save a baseline snapshot (enables one-time alerts for new models, atis-latch arms, and signature epochs):
+python3 ~/.claude/hooks/routing_watch.py --baseline save opus-5-5-dec21 336
+
+# Backfill & inspect probable routing labels for past sessions:
+python3 ~/.claude/hooks/routing_watch.py --backfill 336
+python3 ~/.claude/hooks/routing_watch.py --labels 168
 ```
 
 ### Automatic Agent Setup
