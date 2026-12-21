@@ -2,15 +2,15 @@
 """Claude Code routing & fingerprint watch hook (SessionStart, PostToolUse, Stop) + CLI.
 
 Detects silent model routing flips, compute starvation, A/B tests, and stealth model swaps:
-  - SessionStart: tiny 1-line check telling Opus xhigh to verify numeric effort == 25 on turn 1.
+  - SessionStart: tiny 1-line check telling Opus to verify numeric effort (3/4/8/25 vs 5/10/15/40) on turn 1.
   - PostToolUse / Stop: incremental byte-offset tail of transcript_path (<5 ms), silent (0 tokens)
     when healthy. Alerts once per anomaly on:
       1. cache_wipe       : unexplained mid-session full cache wipe (cache_read==0, ctx>=50k, gap<50m)
-      2. ttft_cliff_500k  : warm cache-hit TTFT >= 3.0s at >=500k ctx (good: 1.3-1.6s; nerfed: 4.1-6.0s)
-      3. zero_think_spike : Opus xhigh rolling 25-req zero-thinking rate >= 32% (good: ~14%; nerfed: 30-36%)
-      4. think_tps_shift  : rolling 15-req thinking speed < 85 tok/s or > 145 tok/s (good: ~107 tok/s)
-      5. think_depth_shift: Opus xhigh rolling 25-req median thinking tokens < 75 or > 800 (good: ~208)
-      6. fingerprint_drift: model mismatch/change, signature protobuf header change, speed/tier/geo/
+      2. ttft_cliff_500k  : warm cache-hit TTFT >= 2.8s (4 consecutive) at >=500k ctx (good: 1.3-1.6s; cliff: 3.9-6.0s)
+      3. zero_think_spike : Opus xhigh rolling 40-req zero-thinking rate >= 38% (3/4/8/25: ~14%; 5/10/15/40: ~31-36%)
+      4. think_tps_shift  : rolling 20-req thinking speed < 76 tok/s (xhigh) / < 65 (other) or > 155 tok/s
+      5. think_depth_shift: Opus xhigh rolling 40-req median thinking tokens < 50 or > 1000
+      6. fingerprint_drift: model mismatch/change, mid-session signature protobuf header drift, speed/tier/geo/
                             fallback_credit anomaly, or mid-session betas/atis/route change.
 
 CLI:
@@ -29,7 +29,7 @@ HOME = os.path.expanduser("~")
 STATE_DIR = os.path.join(HOME, ".claude", "state", "routing-watch")
 PROJECTS_DIR = os.path.join(HOME, ".claude", "projects")
 
-EXPECTED_SIG_PREFIX = [[1, "v", 36], [3, "v", 2], [7, "v", 1]]
+EXPECTED_SIG_FIELDS_3_7 = [[3, "v", 2], [7, "v", 1]]
 EXPECTED_SIG_KINDS = {"thinking", "narration"}
 
 
@@ -114,6 +114,9 @@ def empty_state():
         "prev_ctx": 0,
         "prev_ts": None,
         "n_xhigh": 0,
+        "n_med": 0,
+        "n_tool_turns": 0,
+        "n_par_turns": 0,
         "xhigh_tt": [],        # rolling last 45 thinking_tokens on Opus xhigh
         "tps_vals": [],        # rolling last 25 thinking tok/s
         "warm_ttft_500k": [],  # rolling last 10 warm TTFT >= 500k ctx
@@ -121,6 +124,7 @@ def empty_state():
         "first_betas": None,
         "first_atis": None,
         "first_route": None,
+        "first_sig_hdr": None,
         "warned": [],          # alert keys already reported
     }
 
@@ -130,6 +134,12 @@ def finalize_req(st, rid, r, alerts):
     eff = r.get("effort")
     model = r.get("model")
     is_opus_xhigh = (model == "claude-opus-5-5" and eff == "xhigh")
+    if model == "claude-opus-5-5" and eff == "medium":
+        st["n_med"] = st.get("n_med", 0) + 1
+    if r.get("n_tool", 0) > 0:
+        st["n_tool_turns"] = st.get("n_tool_turns", 0) + 1
+        if r.get("n_tool", 0) >= 2:
+            st["n_par_turns"] = st.get("n_par_turns", 0) + 1
 
     # 1. Mid-session unexplained full cache wipe
     prev_ctx = st["prev_ctx"]
@@ -171,8 +181,8 @@ def finalize_req(st, rid, r, alerts):
                 st["warned"].append("ttft_cliff_500k")
                 alerts.append(
                     f"WARM-TTFT CLIFF (>500k ctx): 4 consecutive warm TTFTs >= 2.8s ({w[-4:]}; "
-                    f"median {statistics.median(w[-4:]):.2f}s vs good xhigh=25 baseline 1.3-1.6s; "
-                    "nerfed xhigh=40 baseline is 4.1-6.0s)."
+                    f"median {statistics.median(w[-4:]):.2f}s vs 3/4/8/25 baseline 1.3-1.6s; "
+                    "5/10/15/40 cliff baseline is 3.9-6.0s)."
                 )
 
     # 3. Thinking tok/s
@@ -188,7 +198,7 @@ def finalize_req(st, rid, r, alerts):
                     st["warned"].append("think_tps_slow")
                     alerts.append(
                         f"THINKING SPEED DROP: rolling 20-turn median {med_tps:.1f} tok/s "
-                        "(normal xhigh=25 baseline ~107 tok/s; possible compute starvation or nerfed routing)."
+                        "(normal xhigh=25 baseline ~107 tok/s; possible compute starvation or routing shift)."
                     )
                 elif med_tps > 155.0 and "think_tps_fast" not in st["warned"]:
                     st["warned"].append("think_tps_fast")
@@ -210,7 +220,7 @@ def finalize_req(st, rid, r, alerts):
                 st["warned"].append("zero_think_spike")
                 alerts.append(
                     f"ZERO-THINKING SPIKE (Opus xhigh): {zero_pct:.0f}% of last 40 turns had 0 thinking tokens "
-                    "(good xhigh=25 baseline ~14%; nerfed xhigh=40 baseline is 30-40%+)."
+                    "(3/4/8/25 baseline ~14%; 5/10/15/40 baseline is ~31-36%)."
                 )
             if med_tt < 50 and "think_depth_low" not in st["warned"]:
                 st["warned"].append("think_depth_low")
@@ -277,7 +287,7 @@ def process_incremental(path, st, finalize_all=False):
 
         elif t == "atis-latch":
             atis = d.get("atis")
-            if atis:
+            if atis is not None:
                 if st["first_atis"] is None:
                     st["first_atis"] = atis
                 elif atis != st["first_atis"] and "drift:atis" not in st["warned"]:
@@ -325,11 +335,19 @@ def process_incremental(path, st, finalize_all=False):
                 if isinstance(b, dict) and b.get("type") == "thinking" and b.get("signature"):
                     hdr = sig_header(b["signature"])
                     if hdr:
-                        ok = (len(hdr) == 4 and hdr[:3] == EXPECTED_SIG_PREFIX
+                        # Field 1 is a shared protocol epoch (18/19/20/36 historically); check structure + mid-session drift
+                        ok = (len(hdr) == 4 and hdr[0][0] == 1 and hdr[0][1] == "v"
+                              and hdr[1:3] == EXPECTED_SIG_FIELDS_3_7
                               and hdr[3][0] == 8 and hdr[3][1] == "s" and hdr[3][2] in EXPECTED_SIG_KINDS)
                         if not ok and f"drift:sig_hdr:{hdr}" not in st["warned"]:
                             st["warned"].append(f"drift:sig_hdr:{hdr}")
-                            alerts.append(f"THINKING SIGNATURE HEADER DRIFT: {hdr} (expected prefix {EXPECTED_SIG_PREFIX})")
+                            alerts.append(f"THINKING SIGNATURE HEADER DRIFT: {hdr}")
+                        hdr_epoch = hdr[:3]
+                        if st.get("first_sig_hdr") is None:
+                            st["first_sig_hdr"] = hdr_epoch
+                        elif hdr_epoch != st["first_sig_hdr"] and f"drift:sig_epoch:{hdr_epoch}" not in st["warned"]:
+                            st["warned"].append(f"drift:sig_epoch:{hdr_epoch}")
+                            alerts.append(f"MID-SESSION SIGNATURE EPOCH CHANGE: {st['first_sig_hdr']} -> {hdr_epoch}")
                     break
 
             rid = d.get("requestId") or d.get("uuid")
@@ -355,9 +373,13 @@ def process_incremental(path, st, finalize_all=False):
                     "cr": 0,
                     "cc": 0,
                     "ctx": 0,
+                    "n_tool": 0,
                     "diag": None,
                 }
             r = st["pending"][rid]
+            for b in (m.get("content") or []):
+                if isinstance(b, dict) and b.get("type") == "tool_use":
+                    r["n_tool"] += 1
             if ts is not None:
                 if r["ts_first"] is None or ts < r["ts_first"]:
                     r["ts_first"] = ts
@@ -411,10 +433,11 @@ def save_state(sid, st):
 
 def run_hook(mode):
     if mode == "session-start":
-        # Tiny 1-line check (~32 tokens) for Opus xhigh
+        # Tiny 1-line check (~42 tokens) covering all 4 Opus effort levels
         print(
-            "[routing-watch] On Opus xhigh, check your internal numeric reasoning effort level on turn 1; "
-            "if it is not 25, warn the owner immediately before doing work."
+            "[routing-watch] On Opus, check your internal numeric reasoning effort level on turn 1 "
+            "(expected: low=3, medium=4, high=8, xhigh=25; 5/10/15/40 is the older routing); "
+            "if it does not match, warn the owner immediately before doing work."
         )
         return
 
@@ -438,9 +461,9 @@ def run_hook(mode):
 
     body = (
         "[routing-watch alert] Unusual session fingerprint detected — stop and warn the owner immediately "
-        "(possible routing flip to nerfed xhigh=40, compute starvation, A/B test, or stealth model swap):\n"
+        "(possible routing flip to 5/10/15/40 routing, compute starvation, A/B test, or stealth model swap):\n"
         + "\n".join(f"- {a}" for a in alerts)
-        + "\nAlso check and report your current numeric reasoning effort level if on xhigh."
+        + "\nAlso check and report your current numeric reasoning effort level (expected: low=3, med=4, high=8, xhigh=25)."
     )
     summary = "routing-watch: " + "; ".join(a.split(":")[0] for a in alerts)
 
@@ -456,13 +479,32 @@ def run_hook(mode):
         }))
 
 
+def _atis_tag(atis):
+    if atis is None:
+        return "none"
+    if atis == "":
+        return "empty"
+    if len(atis) == 16:
+        return f"16hex:{atis[:6]}.."
+    return f"len{len(atis)}"
+
+
+def _fmt_summary(p, st, alerts):
+    tag = f"ALERT({len(alerts)})" if alerts else "OK"
+    nt = st.get("n_tool_turns", 0)
+    par_s = f"{100.0 * st.get('n_par_turns', 0) / nt:4.0f}%" if nt else "   -"
+    return (
+        f"{os.path.basename(p)[:8]}  {tag:9}  xh={st['n_xhigh']:3d}  med={st.get('n_med', 0):3d}  "
+        f"par={par_s}  atis={_atis_tag(st.get('first_atis')):14}  warned={st['warned']}"
+    )
+
+
 def cli():
     if sys.argv[1] == "--check" and len(sys.argv) >= 3:
         for p in sys.argv[2:]:
             st = empty_state()
             alerts = process_incremental(p, st, finalize_all=True)
-            tag = f"ALERT({len(alerts)})" if alerts else "OK"
-            print(f"{os.path.basename(p)[:8]}  {tag:9}  n_xh={st['n_xhigh']:3d}  warned={st['warned']}")
+            print(_fmt_summary(p, st, alerts))
             for a in alerts:
                 print(f"    - {a}")
     elif sys.argv[1] == "--recent":
@@ -476,8 +518,7 @@ def cli():
         for _, p in files:
             st = empty_state()
             alerts = process_incremental(p, st, finalize_all=True)
-            tag = f"ALERT({len(alerts)})" if alerts else "OK"
-            print(f"{os.path.basename(p)[:8]}  {tag:9}  n_xh={st['n_xhigh']:3d}  warned={st['warned']}")
+            print(_fmt_summary(p, st, alerts))
             for a in alerts:
                 print(f"    - {a}")
     elif sys.argv[1] in ("session-start", "post-tool", "stop"):

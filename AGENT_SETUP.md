@@ -61,6 +61,6 @@ Hand this file to Claude Code (or any coding agent) to install and verify `routi
    ```
 
 4. **Expected behavior:**
-   - On `SessionStart`: prints a 1-line check (~32 tokens) asking Opus `xhigh` to verify numeric reasoning effort == `25`.
+   - On `SessionStart`: prints a 1-line check (~42 tokens) asking Opus to verify its numeric reasoning effort level (`low=3, medium=4, high=8, xhigh=25`; `5/10/15/40` is the older routing).
    - On `PostToolUse` / `Stop`: silent (0 tokens) when healthy; alerts once per anomaly if a mid-session cache wipe, >500k warm-TTFT cliff, thinking-rate/speed shift, or protocol/signature drift occurs.
    - To tune the expected effort number or thresholds for future checkpoints, edit the constants at the top of `~/.claude/hooks/routing_watch.py`.
