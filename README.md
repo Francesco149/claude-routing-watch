@@ -10,7 +10,7 @@ Empirical forensics and lightweight Claude Code hooks for detecting **silent ser
 
 Across two months of Claude Code JSONL transcripts on three machines (**58,689 `medium` + 35,419 `xhigh` + `low`/`high` probes**, all under the exact same `claude-opus-5-5` model ID), two distinct server-side Opus routings were observed with different internal numeric effort scales:
 
-| Effort setting | Routing A (Opus Next) | Routing B (Opus 5.5) |
+| Effort setting | Routing A (`claude-opus-5-6`) | Routing B (`claude-opus-5-5`) |
 |---|---|---|
 | `low` | **`3`** | **`5`** |
 | `medium` | **`4`** | **`10`** |
@@ -19,10 +19,70 @@ Across two months of Claude Code JSONL transcripts on three machines (**58,689 `
 
 *(These are different models' internal scales, not "higher number = more effort": `medium = 4` on Routing A thinks ~2× more often, ~2× deeper, and writes ~2.3× longer outputs than `medium = 10` on Routing B.)*
 
-- **Routing A (`3 / 4 / 8 / 25`)**: fast, thorough, consistent warm cache-hit TTFT up to 1M context, skips thinking on only ~14% (`xhigh`) / ~16–24% (`medium`) of turns, and heavily batches parallel tool calls. Observed across multiple experiment waves starting **Dec 10** (`medium`) and **Dec 15 / Dec 19–20** (`xhigh` + `medium`).
-- **Routing B (`5 / 10 / 15 / 40`)**: skips thinking on ~31–36% (`xhigh`) / ~33–40% (`medium`) of turns, rarely batches parallel `Bash` calls, and exhibits a sharp warm-TTFT cliff above 500k context in Dec 6, Dec 13, and Dec 20–21 `xhigh` sessions.
+- **Routing A (`3 / 4 / 8 / 25` — confirmed to be `claude-opus-5-6`)**: fast, thorough, consistent warm cache-hit TTFT up to 1M context, skips thinking on only ~14% (`xhigh`) / ~16–24% (`medium`) of turns, and heavily batches parallel tool calls. Observed across multiple stealth A/B waves under `claude-opus-5-5` starting **Dec 10** (`medium`) and **Dec 15 / Dec 19–20** (`xhigh` + `medium`).
+- **Routing B (`5 / 10 / 15 / 40` — `claude-opus-5-5`)**: skips thinking on ~31–36% (`xhigh`) / ~33–40% (`medium`) of turns, rarely batches parallel `Bash` calls, and exhibits a sharp warm-TTFT cliff above 500k context in Dec 6, Dec 13, and Dec 20–21 `xhigh` sessions.
 
 At **`2026-12-20 20:00:00 UTC`**, the backend silently flipped **mid-session** from Routing A (`25`) → Routing B (`40`) across active `xhigh` sessions (and a `medium` session on another machine flipped with a full cache wipe at `20:53:26 UTC`).
+
+---
+
+## Update (Dec 21, 2026): Routing A Confirmed as `claude-opus-5-6` & Causal Proof of `atis`
+
+### 1. Direct Confirmation of `claude-opus-5-6` (`3 / 4 / 8 / 25`)
+`@anthropic-ai/claude-code@2.1.354` (`next` tag on npm) introduced `claude-opus-5-6` / `opus_5_6_prompt_bundle` strings. Querying `--model claude-opus-5-6` directly confirms:
+
+- **Accounts with access** (tested on Ultra) receive `claude-opus-5-6` directly with empty `atis-latch`, returning the exact Routing A numeric effort scale (**`low=3, medium=4, high=8, xhigh=25`**).
+- **Accounts without access** (tested on Pro) receive `404 not_found_error` (`"There's an issue with the selected model (claude-opus-5-6). It may not exist or you may not have access to it."`).
+- **Works on older Claude Code binaries too**: `--model claude-opus-5-6` works on `2.1.336` and `2.1.353` as well as `2.1.354` (even though `2.1.336`–`2.1.353` don't list `claude-opus-5-6` in `/model` yet).
+
+### 2. Check If Your Account Has Direct Access to `claude-opus-5-6`
+
+Run a quick 1-turn probe (no tools, no session saved):
+
+```bash
+claude -p --tools "" --no-session-persistence --model claude-opus-5-6 --effort xhigh \
+  "Reply with ONLY your internal numeric reasoning effort level (just the number)."
+```
+
+- If it replies **`25`**, your account has direct access to Opus 5.6 (bypassing the `claude-opus-5-5` `atis` A/B lottery).
+- If it returns **`404 not_found_error`**, your account does not have direct `claude-opus-5-6` access yet (though it may still be enrolled in a Routing A `atis` arm under `claude-opus-5-5`).
+
+To route `opus` (default sessions + subagents using `model: "opus"`) to `claude-opus-5-6` automatically, add `ANTHROPIC_DEFAULT_OPUS_MODEL` to `~/.claude/settings.json`:
+
+```json
+{
+  "model": "opus",
+  "env": {
+    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-6"
+  }
+}
+```
+
+### 3. Correlation with 49Agents' `atis` Research & Direct Causal Proof
+
+[49Agents independently documented](https://49agents.com/research/claude-code-atis-hidden-value/) that Claude Code downloads a hidden per-account/model `atis` string on startup, caches it on disk, and sends it back on requests — causing tool calls per request to jump from `1.27` (no `atis`) to `3.20` (with `atis`), and from `1.16–1.25` to `6.14–6.83` on a controlled 5-question benchmark.
+
+Inspecting Claude Code (`2.1.336`–`2.1.354`) and our local transcripts confirms this is the **exact same mechanism** behind Routing A vs Routing B:
+
+- **Mechanism:** Claude Code fetches `/api/oauth/operon/client_data`, caches `data.atis` in `~/.claude.json` under `clientDataCacheSlots["bi1-<hash>"]` (keyed by org, model, entrypoint, and `cc_version`), latches it as `atis-latch`, and sends it to first-party endpoints (`x-cc-atis-current`).
+- **Tool-calls-per-request correlation** across 22,700+ local Opus 5.5 requests:
+
+| `atis-latch` arm | Sessions | Reqs | Tool calls / req | Tool calls / tool-req | Parallel `Bash` | Effort scale |
+|---|---:|---:|---:|---:|---:|---|
+| `(empty)` | 131 | 21,373 | **1.01** | **1.07** | **1.7%** | `5/10/15/40` (Routing B) |
+| `70c0f6..` (Dec 10–11) | 4 | 301 | **1.49** | **1.62** | **31.0%** | `3/4/8/25` (Routing A) |
+| `ed255b..` (Dec 15–17) | 6 | 375 | **1.67** | **1.85** | **31.9%** | `3/4/8/25` (Routing A) |
+| `b22b9b..` (Dec 18–20) | 8 | 922 | **1.75** | **1.80** | **48.6%** | `3/4/8/25` (Routing A) |
+| `358106..` (Dec 21) | 12 | 54 | **1.48** | **1.90** | **73.7%** | `3/4/8/25` (Routing A) |
+| `a3f348..` (Dec 21) | 4 | 9 | **0.22** | **1.00** | **0.0%** | `5/10/15/40` (Routing B control) |
+
+- **Causal A/B test on the same enrolled account (`claude-opus-5-5`, `xhigh`, same `2.1.353` binary, same entrypoint, isolated `CLAUDE_CONFIG_DIR`):**
+  1. `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` + cached Routing-A `atis` kept → **`xhigh = 25`** (Routing A / Opus 5.6)
+  2. `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` + `atis` removed → **`xhigh = 40`** (Routing B / Opus 5.5)
+  3. `atis` removed *without* `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` → immediately re-downloaded `atis` from `/api/oauth/operon/client_data` and returned **`xhigh = 25`** (reproducing 49Agents §05).
+- **Server-side account binding & version gating:**
+  - Injecting an enrolled account's Routing-A `atis` into a non-enrolled account's cache slot latches the string locally, but the server still routes it to **`xhigh = 40`**. You can opt *out* of an enrolled arm by stripping `atis` + disabling `client_data` fetches, but you cannot opt *into* another account's arm.
+  - `/api/oauth/operon/client_data` also gates `atis` by client version/entrypoint (e.g., on the same enrolled account, `2.1.353` `claude-vscode` received the Routing-A `atis` while `2.1.336` and `2.1.354` received `None` → `xhigh = 40`).
 
 ### What did NOT change in the JSONL metadata
 Static fields remained identical across both routings:
