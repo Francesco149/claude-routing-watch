@@ -29,15 +29,15 @@ At **`2026-12-20 20:00:00 UTC`**, the backend silently flipped **mid-session** f
 ## Update (Dec 21, 2026): Routing A Confirmed as `claude-opus-5-6` & Causal Proof of `atis`
 
 ### 1. Direct Confirmation of `claude-opus-5-6` (`3 / 4 / 8 / 25`)
-`@anthropic-ai/claude-code@2.1.354` (`next` tag on npm) introduced `claude-opus-5-6` / `opus_5_6_prompt_bundle` strings. Querying `--model claude-opus-5-6` directly confirms:
+`@anthropic-ai/claude-code@2.1.354` (now `latest` on npm) introduced `claude-opus-5-6` / `opus_5_6_prompt_bundle` and **natively resolves `"model": "opus"` to `claude-opus-5-6`** without any model pinning. Querying `claude-opus-5-6` directly confirms:
 
 - **Accounts with access** (tested on Ultra) receive `claude-opus-5-6` directly with empty `atis-latch`, returning the exact Routing A numeric effort scale (**`low=3, medium=4, high=8, xhigh=25`**).
-- **Accounts without access** (tested on Pro) receive `404 not_found_error` (`"There's an issue with the selected model (claude-opus-5-6). It may not exist or you may not have access to it."`).
-- **Works on older Claude Code binaries too**: `--model claude-opus-5-6` works on `2.1.336` and `2.1.353` as well as `2.1.354` (even though `2.1.336`–`2.1.353` don't list `claude-opus-5-6` in `/model` yet).
+- **Accounts without access** (tested on Pro prior to broader rollout) received `404 not_found_error` (`"There's an issue with the selected model (claude-opus-5-6). It may not exist or you may not have access to it."`).
+- **Works on older Claude Code binaries too**: `--model claude-opus-5-6` works on `2.1.336` and `2.1.353` as well as `2.1.354`, though older binaries (`<= 2.1.353`) still resolve unpinned `"model": "opus"` to `claude-opus-5-5` (`40`).
 
 ### 2. Check If Your Account Has Direct Access to `claude-opus-5-6`
 
-Run a quick 1-turn probe (no tools, no session saved):
+Update to `2.1.354+` (`claude update`) and run a quick 1-turn probe (no tools, no session saved):
 
 ```bash
 claude -p --tools "" --no-session-persistence --model claude-opus-5-6 --effort xhigh \
@@ -45,9 +45,7 @@ claude -p --tools "" --no-session-persistence --model claude-opus-5-6 --effort x
 ```
 
 - If it replies **`25`**, your account has direct access to Opus 5.6 (bypassing the `claude-opus-5-5` `atis` A/B lottery).
-- If it returns **`404 not_found_error`**, your account does not have direct `claude-opus-5-6` access yet (though it may still be enrolled in a Routing A `atis` arm under `claude-opus-5-5`).
-
-To route `opus` (default sessions + subagents using `model: "opus"`) to `claude-opus-5-6` automatically, add `ANTHROPIC_DEFAULT_OPUS_MODEL` to `~/.claude/settings.json`:
+- On **`2.1.354+`**, `"model": "opus"` routes to `claude-opus-5-6` automatically with no extra config. If you are on an older binary (`<= 2.1.353`, e.g., before the VS Code extension updates), you can temporarily route `opus` (default sessions + subagents) to `claude-opus-5-6` via `~/.claude/settings.json` (remember to remove the pin once updated so future Opus releases aren't pinned to 5.6):
 
 ```json
 {
