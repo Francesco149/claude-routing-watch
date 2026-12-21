@@ -89,6 +89,10 @@ python3 ~/.claude/hooks/routing_watch.py --recent 48
 python3 ~/.claude/hooks/routing_watch.py --check /path/to/session.jsonl
 ```
 
+# Audit different effort levels:
+python3 ~/.claude/hooks/routing_watch.py --effort=medium|high|xhigh
+```
+
 ### Automatic Agent Setup
 
 Give [`AGENT_SETUP.md`](AGENT_SETUP.md) to any coding agent (Claude Code, Codex, etc.) to install and verify the hooks in one shot.

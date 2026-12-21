@@ -2,20 +2,24 @@
 """Claude Code routing & fingerprint watch hook (SessionStart, PostToolUse, Stop) + CLI.
 
 Detects silent model routing flips, compute starvation, A/B tests, and stealth model swaps:
-  - SessionStart: tiny 1-line check telling Opus xhigh to verify numeric effort == 25 on turn 1.
+  - SessionStart: tiny 1-line check telling Opus to verify its numeric effort on turn 1
+    (only for efforts with a known number in BASELINES, i.e. xhigh == 25).
   - PostToolUse / Stop: incremental byte-offset tail of transcript_path (<5 ms), silent (0 tokens)
     when healthy. Alerts once per anomaly on:
       1. cache_wipe       : unexplained mid-session full cache wipe (cache_read==0, ctx>=50k, gap<50m)
       2. ttft_cliff_500k  : warm cache-hit TTFT >= 3.0s at >=500k ctx (good: 1.3-1.6s; nerfed: 4.1-6.0s)
-      3. zero_think_spike : Opus xhigh rolling 25-req zero-thinking rate >= 32% (good: ~14%; nerfed: 30-36%)
+      3. zero_think_spike : Opus <effort> rolling 40-req zero-thinking rate >= BASELINES[effort]["zero_max"]
       4. think_tps_shift  : rolling 15-req thinking speed < 85 tok/s or > 145 tok/s (good: ~107 tok/s)
-      5. think_depth_shift: Opus xhigh rolling 25-req median thinking tokens < 75 or > 800 (good: ~208)
+      5. think_depth_shift: Opus <effort> rolling 40-req median thinking tokens outside BASELINES[effort] band
       6. fingerprint_drift: model mismatch/change, signature protobuf header change, speed/tier/geo/
                             fallback_credit anomaly, or mid-session betas/atis/route change.
+
+Watched effort: --effort=medium|high|xhigh (default medium), works in hook and CLI modes.
 
 CLI:
   python3 ~/.claude/hooks/routing_watch.py --check <session.jsonl>
   python3 ~/.claude/hooks/routing_watch.py --recent [hours=48]
+  python3 ~/.claude/hooks/routing_watch.py --effort=medium
 """
 import base64
 import datetime
@@ -31,6 +35,18 @@ PROJECTS_DIR = os.path.join(HOME, ".claude", "projects")
 
 EXPECTED_SIG_PREFIX = [[1, "v", 36], [3, "v", 2], [7, "v", 1]]
 EXPECTED_SIG_KINDS = {"thinking", "narration"}
+
+# Opus baselines per effort. medium/high: p50 and ~p99 of within-session rolling windows from
+# local transcripts (2026-12-21); xhigh: original hand-tuned values.
+BASELINES = {
+    "medium": {"zero_max": 56, "tt_lo": 25, "tt_hi": 250, "tps_slow": 65.0,
+               "zero_good": 32, "tt_good": 74, "tps_good": 91, "num": None},
+    "high":   {"zero_max": 47, "tt_lo": 30, "tt_hi": 300, "tps_slow": 55.0,
+               "zero_good": 28, "tt_good": 90, "tps_good": 87, "num": None},
+    "xhigh":  {"zero_max": 38, "tt_lo": 50, "tt_hi": 1000, "tps_slow": 76.0,
+               "zero_good": 14, "tt_good": 208, "tps_good": 107, "num": 25},
+}
+EFFORT = "xhigh"  # overridden by --effort=<level>
 
 
 def parse_ts(ts_s):
@@ -113,8 +129,8 @@ def empty_state():
         "order": [],           # ordered finalized rids (capped to last 10)
         "prev_ctx": 0,
         "prev_ts": None,
-        "n_xhigh": 0,
-        "xhigh_tt": [],        # rolling last 45 thinking_tokens on Opus xhigh
+        "n_eff": 0,
+        "eff_tt": [],          # rolling last 45 thinking_tokens on Opus at the watched effort
         "tps_vals": [],        # rolling last 25 thinking tok/s
         "warm_ttft_500k": [],  # rolling last 10 warm TTFT >= 500k ctx
         "first_model": None,
@@ -129,7 +145,8 @@ def finalize_req(st, rid, r, alerts):
     """Evaluate a completed request and update rolling stats."""
     eff = r.get("effort")
     model = r.get("model")
-    is_opus_xhigh = (model == "claude-opus-5-5" and eff == "xhigh")
+    b = BASELINES[EFFORT]
+    is_target = (model == "claude-opus-5-5" and eff == EFFORT)
 
     # 1. Mid-session unexplained full cache wipe
     prev_ctx = st["prev_ctx"]
@@ -183,46 +200,46 @@ def finalize_req(st, rid, r, alerts):
             st["tps_vals"] = st["tps_vals"][-25:]
             if len(st["tps_vals"]) >= 20:
                 med_tps = statistics.median(st["tps_vals"][-20:])
-                slow_thresh = 76.0 if is_opus_xhigh else 65.0
+                slow_thresh = b["tps_slow"] if is_target else 65.0
                 if med_tps < slow_thresh and "think_tps_slow" not in st["warned"]:
                     st["warned"].append("think_tps_slow")
                     alerts.append(
                         f"THINKING SPEED DROP: rolling 20-turn median {med_tps:.1f} tok/s "
-                        "(normal xhigh=25 baseline ~107 tok/s; possible compute starvation or nerfed routing)."
+                        f"(normal Opus {EFFORT} baseline ~{b['tps_good']} tok/s; possible compute starvation or nerfed routing)."
                     )
                 elif med_tps > 155.0 and "think_tps_fast" not in st["warned"]:
                     st["warned"].append("think_tps_fast")
                     alerts.append(
                         f"UNUSUAL THINKING SPEEDUP: rolling 20-turn median {med_tps:.1f} tok/s "
-                        "(normal baseline ~107 tok/s; possible stealth smaller/faster model or A/B test)."
+                        f"(normal Opus {EFFORT} baseline ~{b['tps_good']} tok/s; possible stealth smaller/faster model or A/B test)."
                     )
 
-    # 4. Opus xhigh zero-thinking rate & thinking depth
-    if is_opus_xhigh:
-        st["n_xhigh"] += 1
-        st["xhigh_tt"].append(r["tt"])
-        st["xhigh_tt"] = st["xhigh_tt"][-45:]
-        if len(st["xhigh_tt"]) >= 40:
-            win = st["xhigh_tt"][-40:]
+    # 4. Opus zero-thinking rate & thinking depth at the watched effort
+    if is_target:
+        st["n_eff"] += 1
+        st["eff_tt"].append(r["tt"])
+        st["eff_tt"] = st["eff_tt"][-45:]
+        if len(st["eff_tt"]) >= 40:
+            win = st["eff_tt"][-40:]
             zero_pct = 100.0 * sum(1 for x in win if x == 0) / len(win)
             med_tt = statistics.median(win)
-            if zero_pct >= 38.0 and "zero_think_spike" not in st["warned"]:
+            if zero_pct >= b["zero_max"] and "zero_think_spike" not in st["warned"]:
                 st["warned"].append("zero_think_spike")
                 alerts.append(
-                    f"ZERO-THINKING SPIKE (Opus xhigh): {zero_pct:.0f}% of last 40 turns had 0 thinking tokens "
-                    "(good xhigh=25 baseline ~14%; nerfed xhigh=40 baseline is 30-40%+)."
+                    f"ZERO-THINKING SPIKE (Opus {EFFORT}): {zero_pct:.0f}% of last 40 turns had 0 thinking tokens "
+                    f"(good baseline ~{b['zero_good']}%)."
                 )
-            if med_tt < 50 and "think_depth_low" not in st["warned"]:
+            if med_tt < b["tt_lo"] and "think_depth_low" not in st["warned"]:
                 st["warned"].append("think_depth_low")
                 alerts.append(
-                    f"THINKING DEPTH DROP (Opus xhigh): median {med_tt:.0f} thinking tokens over last 40 turns "
-                    "(good xhigh=25 baseline ~208; possible under-thinking / A/B test)."
+                    f"THINKING DEPTH DROP (Opus {EFFORT}): median {med_tt:.0f} thinking tokens over last 40 turns "
+                    f"(good baseline ~{b['tt_good']}; possible under-thinking / A/B test)."
                 )
-            elif med_tt > 1000 and "think_depth_high" not in st["warned"]:
+            elif med_tt > b["tt_hi"] and "think_depth_high" not in st["warned"]:
                 st["warned"].append("think_depth_high")
                 alerts.append(
-                    f"THINKING DEPTH SURGE (Opus xhigh): median {med_tt:.0f} thinking tokens over last 40 turns "
-                    "(good baseline ~208; possible effort-budget A/B test)."
+                    f"THINKING DEPTH SURGE (Opus {EFFORT}): median {med_tt:.0f} thinking tokens over last 40 turns "
+                    f"(good baseline ~{b['tt_good']}; possible effort-budget A/B test)."
                 )
 
 
@@ -395,7 +412,9 @@ def load_state(sid):
     p = os.path.join(STATE_DIR, f"{sid}.json")
     try:
         with open(p, encoding="utf-8") as fh:
-            return json.load(fh)
+            st = empty_state()
+            st.update(json.load(fh))  # keeps state files from older versions loadable
+            return st
     except Exception:
         return empty_state()
 
@@ -411,11 +430,13 @@ def save_state(sid, st):
 
 def run_hook(mode):
     if mode == "session-start":
-        # Tiny 1-line check (~32 tokens) for Opus xhigh
-        print(
-            "[routing-watch] On Opus xhigh, check your internal numeric reasoning effort level on turn 1; "
-            "if it is not 25, warn the owner immediately before doing work."
-        )
+        # Tiny 1-line check (~32 tokens), only when the expected effort number is known
+        num = BASELINES[EFFORT]["num"]
+        if num:
+            print(
+                f"[routing-watch] On Opus {EFFORT}, check your internal numeric reasoning effort level on turn 1; "
+                f"if it is not {num}, warn the owner immediately before doing work."
+            )
         return
 
     try:
@@ -438,9 +459,9 @@ def run_hook(mode):
 
     body = (
         "[routing-watch alert] Unusual session fingerprint detected — stop and warn the owner immediately "
-        "(possible routing flip to nerfed xhigh=40, compute starvation, A/B test, or stealth model swap):\n"
+        "(possible routing flip, compute starvation, A/B test, or stealth model swap):\n"
         + "\n".join(f"- {a}" for a in alerts)
-        + "\nAlso check and report your current numeric reasoning effort level if on xhigh."
+        + "\nAlso check and report your current numeric reasoning effort level."
     )
     summary = "routing-watch: " + "; ".join(a.split(":")[0] for a in alerts)
 
@@ -462,7 +483,7 @@ def cli():
             st = empty_state()
             alerts = process_incremental(p, st, finalize_all=True)
             tag = f"ALERT({len(alerts)})" if alerts else "OK"
-            print(f"{os.path.basename(p)[:8]}  {tag:9}  n_xh={st['n_xhigh']:3d}  warned={st['warned']}")
+            print(f"{os.path.basename(p)[:8]}  {tag:9}  n_eff={st['n_eff']:3d}  warned={st['warned']}")
             for a in alerts:
                 print(f"    - {a}")
     elif sys.argv[1] == "--recent":
@@ -477,7 +498,7 @@ def cli():
             st = empty_state()
             alerts = process_incremental(p, st, finalize_all=True)
             tag = f"ALERT({len(alerts)})" if alerts else "OK"
-            print(f"{os.path.basename(p)[:8]}  {tag:9}  n_xh={st['n_xhigh']:3d}  warned={st['warned']}")
+            print(f"{os.path.basename(p)[:8]}  {tag:9}  n_eff={st['n_eff']:3d}  warned={st['warned']}")
             for a in alerts:
                 print(f"    - {a}")
     elif sys.argv[1] in ("session-start", "post-tool", "stop"):
@@ -492,6 +513,12 @@ if __name__ == "__main__":
     except Exception:
         pass
     try:
+        for arg in sys.argv[1:]:
+            if arg.startswith("--effort="):
+                EFFORT = arg.split("=", 1)[1]
+                sys.argv.remove(arg)
+                break
+        BASELINES[EFFORT]  # fail fast on an unknown effort
         if len(sys.argv) >= 2:
             cli()
         else:
