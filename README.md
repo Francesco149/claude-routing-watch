@@ -1,5 +1,7 @@
 # claude-routing-watch
 
+https://github.com/user-attachments/assets/3da47331-604e-41a3-8a58-2a39027f1f00
+
 Empirical forensics and lightweight Claude Code hooks for detecting **silent server-side model/routing flips**, **compute starvation**, and **stealth A/B tests** in Claude Code JSONL transcripts.
 
 ---
